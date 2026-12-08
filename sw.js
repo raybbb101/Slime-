@@ -1,5 +1,5 @@
 // スライムのへや：オフラインでも開けるように、読みこんだものをとっておく
-const CACHE = "slime-v5";
+const CACHE = "slime-v6";
 const CORE = ["./", "./index.html", "./manifest.webmanifest", "./icons/icon-192.png", "./icons/icon-512.png", "./icons/favicon-32.png"];
 // バージョンが URL に入っている外部のもの（three.js・cannon-es・MediaPipe・フォント）は、一度とったら使いまわす
 const LONG = ["cdn.jsdelivr.net", "storage.googleapis.com", "fonts.googleapis.com", "fonts.gstatic.com"];

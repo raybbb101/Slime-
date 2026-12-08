@@ -99,6 +99,18 @@ canvas{display:block;width:100%;height:100%;outline:none}
 #arCtl label{display:grid;grid-template-columns:5.2em 1fr;align-items:center;font-weight:800}
 #arCtl input{width:100%;accent-color:var(--aqua);min-height:30px}
 #arCtl .arbtn{justify-self:start;padding:8px 14px;min-height:40px;font-size:14px}
+#help{max-width:calc(100vw - 200px)}
+#split{right:14px;bottom:14px;pointer-events:auto;font:inherit;font-size:15px;font-weight:800;border:0;border-radius:999px;padding:9px 18px;min-height:46px;
+  background:var(--aqua);color:#fff;box-shadow:0 2px 12px rgba(20,60,90,.18);cursor:pointer;display:flex;gap:8px;align-items:center}
+#split kbd{font:inherit;font-size:12px;color:#d9f3ff}
+#split #kidN{background:rgba(255,255,255,.3);border-radius:999px;padding:0 8px;font-size:13px;min-width:1.6em;text-align:center}
+#split:focus-visible{outline:3px solid var(--ink);outline-offset:2px}
+@media (pointer:coarse){
+  #split{right:16px;bottom:206px;width:62px;height:62px;padding:0;border-radius:50%;justify-content:center;flex-direction:column;gap:0;font-size:13px;line-height:1.15}
+  #split kbd{display:none}
+  #split #kidN{font-size:11px;padding:0 6px}
+}
+body.ar #split{display:none}
 [hidden]{display:none!important}
 #install{top:70px;right:14px;pointer-events:auto;font:inherit;font-size:14px;font-weight:800;border:0;border-radius:999px;padding:9px 16px;min-height:42px;
   background:var(--aqua);color:#fff;box-shadow:0 2px 10px rgba(20,60,90,.18);cursor:pointer}
@@ -131,12 +143,14 @@ body.ar #title{background:var(--panel);border-radius:14px;padding:8px 12px;backd
   <div><b>Space</b>ジャンプ（ダッシュ中なら大ジャンプ）</div>
   <div><b>Shift</b>ダッシュ（押しながら）</div>
   <div><b>Q / E</b>左手・右手をにゅーっと伸ばす（長押しほど長く）</div>
+  <div><b>F</b>分裂（ちぎれた子は勝手に動くよ。さわると吸収して、少し大きくなる）</div>
   <div><b>床をドラッグ</b>視点を回す　<b style="min-width:0">ホイール</b> ズーム</div>
   <div style="color:var(--soft)">通ったところの草は、ぺたっと倒れて、ゆっくり起き上がるよ。右奥の高い草はらでは草をかきわけて、左奥の森では木のあいだをぬけて進めるよ</div>
 </div>
 <div class="hud" id="hint">クリックしてからキーで移動。芝生の上をおさんぽしよう</div>
 <div id="pad"><div id="stick"><div id="knob"></div></div><button class="btn" id="bd">ダッシュ</button><button class="btn" id="bj">ジャンプ</button><button class="btn" id="bq">左手</button><button class="btn" id="be">右手</button></div>
 <div class="hud" id="tabs" role="tablist" aria-label="モード"><button role="tab" id="tabField" aria-selected="true">草原</button><button role="tab" id="tabAR" aria-selected="false">AR</button></div>
+<button class="hud" id="split" aria-label="分裂（子スライムを生みだす）"><kbd>F</kbd>分裂<span id="kidN" hidden></span></button>
 <button class="hud" id="install" hidden>アプリとしてインストール</button>
 <div class="hud" id="arPanel" hidden>
   <h2>AR でスライムをよぶ</h2>
@@ -314,10 +328,10 @@ class Sim {
     this.cy = clamp(this.cy, -0.09, 0.07);
     // 跡
     this.landBoost = Math.max(0, this.landBoost-dt*4);
-    if (this.grounded && this.h < 0.03){     // 床の上だけ跡が残る
+    if (!this.noTrail && this.grounded && this.h < 0.03){     // 床の上だけ跡が残る
       const L = this.trail[this.trail.length-1];
       if (!L || L[3]!==this.seg || (this.px-L[0])**2+(this.pz-L[1])**2 >= TRAIL_SP*TRAIL_SP)
-        this.trail.push([this.px, this.pz, t, this.seg, R*0.78*(1+0.35*Math.max(this.sq,0))*(1+0.3*this.landBoost)]);
+        this.trail.push([this.px, this.pz, t, this.seg, R*0.78*(this.wscale||1)*(1+0.35*Math.max(this.sq,0))*(1+0.3*this.landBoost)]);
     }
     while (this.trail.length && t-this.trail[0][2] > TRAIL_LIFE) this.trail.shift();
     if (this.trail.length > 900) this.trail.splice(0, this.trail.length-900);
@@ -542,17 +556,18 @@ function apply(){
     P[j] = dX*u*sL - dZ*w*sA; P[j+2] = dZ*u*sL + dX*w*sA; P[j+1] *= sY;
   }
   bpos.needsUpdate = true; bodyGeo.computeVertexNormals();
-  const y0 = 0.002 + s.h;
-  body.position.set(s.px, y0, s.pz); cloud.position.set(s.px, y0+0.004, s.pz);
+  const y0 = 0.002 + s.h, K = mainSZ(); s.wscale = K;      // K：吸収して大きくなったぶん
+  body.position.set(s.px, y0, s.pz); cloud.position.set(s.px, y0+0.004*K, s.pz);
+  body.scale.setScalar(K); cloud.scale.setScalar(0.94*K);
   // コア
   const Q = cpos.array, sp=clamp(mp.spiky,0,1), dr=clamp(mp.drop,0,1);
   for (let j=0;j<NC*3;j++) Q[j] = C0[j] + sp*dSp[j] + dr*dDr[j];
   cpos.needsUpdate = true; coreGeo.computeVertexNormals();
   const hc=0.42, yc=H*hc*(1-0.48*s.sq)*s.sqY, ld=0.30*H*hc**1.5*s.sqL, t=s.time, jit=mp.jitter;
-  core.position.set(s.px + s.lx*ld + s.cx + jit*Math.sin(t*61), y0 + yc + s.cy + mp.core_z + mp.bob*Math.abs(Math.sin(s.bobPh)), s.pz + s.lz*ld + s.cz + jit*Math.cos(t*53));
+  core.position.set(s.px + (s.lx*ld + s.cx + jit*Math.sin(t*61))*K, y0 + (yc + s.cy + mp.core_z + mp.bob*Math.abs(Math.sin(s.bobPh)))*K, s.pz + (s.lz*ld + s.cz + jit*Math.cos(t*53))*K);
   const cs = mp.core_scale;
   const cm = Math.min(1, Math.min(s.sqL, s.sqA)*1.15);
-  core.scale.set(cs[0]*(1+0.12*s.sq)*cm, cs[1]*(1-0.18*s.sq), cs[2]*(1+0.12*s.sq)*cm);
+  core.scale.set(cs[0]*(1+0.12*s.sq)*cm*K, cs[1]*(1-0.18*s.sq)*K, cs[2]*(1+0.12*s.sq)*cm*K);
   core.rotation.set(0.25*Math.sin(t*0.5), s.spinPh, 0.2*Math.cos(t*0.37));
   const beat = 0.5+0.5*Math.sin(s.pulsePh);
   let pulse = (1-mp.pulse_depth) + mp.pulse_depth*beat**mp.pulse_sharp;
@@ -562,11 +577,11 @@ function apply(){
   coreMat.emissive.copy(col); coreMat.emissiveIntensity = 2.6*pulse;
   coreMat.color.copy(col).multiplyScalar(0.10);
   halo.position.copy(core.position); halo.material.color.copy(col);
-  halo.material.opacity = clamp(0.16*pulse, 0, 0.5); halo.scale.setScalar(0.55+0.12*pulse);
+  halo.material.opacity = clamp(0.16*pulse, 0, 0.5); halo.scale.setScalar((0.55+0.12*pulse)*K);
   glow.position.copy(core.position); glow.color.copy(col); glow.intensity = 1.6*pulse;
   // 影
   const lift = clamp(s.h/1.2,0,1);
-  blob.position.set(s.px, 0.003, s.pz); blob.scale.setScalar((1.5+0.4*s.sq)*(1-0.3*lift)); blob.material.opacity = 1-0.6*lift;
+  blob.position.set(s.px, 0.003, s.pz); blob.scale.setScalar((1.5+0.4*s.sq)*(1-0.3*lift)*K); blob.material.opacity = 1-0.6*lift;
   buildTrail(s);
 }
 
@@ -715,7 +730,7 @@ function updateGrass(dt){
   if (!GRASS) return;
   dt = Math.min(dt, 0.05);
   grassU.uT.value += dt; grassU.uC.value.set(controls.target.x, controls.target.z);
-  if (sim.h < 0.18) pressAt(sim.px, sim.pz, R*0.92*Math.min(1.15, sim.sqA*0.5+sim.sqL*0.5), sim.vx, sim.vz, 1-sim.h/0.18*0.6);
+  if (sim.h < 0.18) pressAt(sim.px, sim.pz, R*0.92*mainSZ()*Math.min(1.15, sim.sqA*0.5+sim.sqL*0.5), sim.vx, sim.vz, 1-sim.h/0.18*0.6);
   else if (sim.h < 0.68 && meadowMask(sim.px, sim.pz) > 0.3) pressAt(sim.px, sim.pz, R*0.85, sim.vx, sim.vz, 0.75-0.5*sim.h/0.85);   // 高い草は空中でも押しのける
   for (const a of arms) if ((a.mesh.visible) && a.tip.y < 0.16) pressAt(a.tip.x, a.tip.z, 0.15, a.tipV.x, a.tipV.z, 0.55);
   if (!pressActive) return;
@@ -1374,8 +1389,8 @@ function puni(f0, f1, dur, vol){   // ぷにっ・ぽんっ という小さな�
   o.connect(g).connect(a.destination); o.start(t); o.stop(t+dur+0.02);
 }
 function shoulder(a, out){
-  const y0 = 0.002 + sim.h, hy = H*(1-0.48*sim.sq)*sim.sqY;
-  return out.set(sim.px, y0 + hy*0.46, sim.pz).addScaledVector(_cr, a.sign*R*0.62*Math.min(sim.sqL, sim.sqA, 1));
+  const K = mainSZ(), y0 = 0.002 + sim.h, hy = H*K*(1-0.48*sim.sq)*sim.sqY;
+  return out.set(sim.px, y0 + hy*0.46, sim.pz).addScaledVector(_cr, a.sign*R*K*0.62*Math.min(sim.sqL, sim.sqA, 1));
 }
 function armGrab(a, it, point){
   const b = it.body, lp = b.pointToLocalFrame(new CANNON.Vec3(point.x, point.y, point.z));
@@ -1718,10 +1733,166 @@ function xrScanHits(frame, ref){
   }
 }
 
+// ---------------------------------------------------------------- 分裂（部屋の中だけ）
+// ・「分裂」ボタン / F キー：スライムがぷるんとふるえて、子スライムが 1 つか 2 つちぎれて飛び出す（何回でも）
+// ・子は勝手に動き回る（操作できるのは親だけ）。遠くへ行きすぎると、親のほうへ戻ってくる
+// ・親で子にさわると、すうっと吸いこんで（吸収）、親が少しずつ大きくなる（R キーで元の大きさ）
+let GROW = 1, GROWt = 1, colR = COL_R;
+const GROW_MAX = 2.0, KID_SAFE = 2.5, KID_EAT = 0.42;
+const mainSZ = ()=> (AR.on || XR.active) ? 1 : GROW;     // AR の時はいつもの大きさ
+const KIDS = [];
+let kidsHidden = false;
+const kidGeo = (()=>{ const g = sphere(1, 12), p = g.attributes.position;
+  for (let i=0;i<p.count;i++){ const x=p.getX(i), y=p.getY(i), z=p.getZ(i), yy = y>=0 ? y : y*0.10, h=(yy+0.10)/1.10;
+    const r = R*(1+0.11*Math.exp(-(((h-0.16)/0.22)**2)))*(1-0.06*ss(0.7,1,h)); p.setXYZ(i, x*r, h*H, z*r); }
+  g.computeVertexNormals(); return g; })();
+// 子の体のぷるぷる（つぶれ・傾き・楕円）は GPU で（親と同じ形の動き）
+function kidMat(src, U){
+  const m = src.clone();
+  m.onBeforeCompile = sh=>{ Object.assign(sh.uniforms, U);
+    sh.vertexShader = sh.vertexShader.replace("#include <common>", "#include <common>\nuniform float uSq, uOv; uniform vec2 uL;")
+      .replace("#include <begin_vertex>", `vec3 transformed = position;
+      { float hh = max(position.y/${H.toFixed(3)}, 0.0), ln = ${(0.30*H).toFixed(4)}*pow(hh, 1.5), sk = -0.04*hh*position.y;
+        transformed += uSq*vec3(position.x*0.38, -position.y*0.48, position.z*0.38) + vec3(uL.x*ln, (uL.x+uL.y)*sk, uL.y*ln)
+          + uOv*vec3(position.x*0.09, 0.0, -position.z*0.08); }`); };
+  m.customProgramCacheKey = ()=>"kid";
+  return m;
+}
+function makeKid(x, y, z, size, dx, dz){
+  const U = {uSq:{value:0}, uOv:{value:0}, uL:{value:new THREE.Vector2()}};
+  const k = {size, U, r:COL_R*size, age:0, vis:0, eat:-1, g:false, preVy:0, from:null, sim:new Sim(), ai:{t:rnd(0.4,0.9), wx:0, wz:0, dash:false}};
+  const s = k.sim; s.noTrail = true; s.breathPh = rnd(0,6); s.pulsePh = rnd(0,6); s.spinPh = rnd(0,6); s.grounded = false; s.airT = 0;
+  s.px = x; s.pz = z; s.vx = dx*3; s.vz = dz*3; s.sqV = -6;
+  k.body = new THREE.Mesh(kidGeo, kidMat(bodyMat, U)); k.body.castShadow = true;
+  k.cloud = new THREE.Mesh(kidGeo, kidMat(cloud.material, U));
+  k.core = new THREE.Mesh(coreGeo, coreMat);
+  k.halo = new THREE.Sprite(halo.material); k.halo.renderOrder = 10;
+  k.blob = new THREE.Mesh(blob.geometry, blob.material.clone()); k.blob.rotation.x = -Math.PI/2;
+  k.parts = [k.body, k.cloud, k.core, k.halo, k.blob];
+  for (const o of k.parts){ o.visible = !kidsHidden; scene.add(o); }
+  k.phys = new CANNON.Body({mass:20*size**3, material:slimePhys, shape:new CANNON.Sphere(k.r), fixedRotation:true, allowSleep:false});
+  k.phys.collisionFilterGroup = 8; k.phys.collisionFilterMask = -1 ^ 2;     // 親とはぶつからない（さわると吸収）
+  k.phys.position.set(x, Math.max(y, k.r), z); k.phys.velocity.set(dx*3, 3.4, dz*3); k.phys.__kid = k;
+  world.addBody(k.phys);
+  KIDS.push(k); return k;
+}
+const kidN = document.getElementById("kidN");
+function kidCount(){ const n = KIDS.filter(k=>k.eat < 0).length; kidN.textContent = n ? String(n) : ""; kidN.hidden = !n; }
+// 分裂：1 つか 2 つ、ぷちっとちぎれて飛び出す
+function doSplit(){
+  if (AR.on || XR.active || kidsHidden) return;
+  audio();
+  const n = Math.random() < 0.5 ? 1 : 2, K = mainSZ(), a0 = Math.random()*Math.PI*2, p = slimeBody.position;
+  for (let i=0;i<n;i++){
+    const a = a0 + i*Math.PI + rnd(-0.4,0.4), dx = Math.cos(a), dz = Math.sin(a);
+    const size = K*(n===1 ? rnd(0.55,0.66) : rnd(0.44,0.52));
+    makeKid(p.x + dx*colR*0.5, p.y + 0.1, p.z + dz*colR*0.5, size, dx, dz);
+    sim.lvx -= dx*2.5; sim.lvz -= dz*2.5;
+  }
+  sim.sqV -= 6; sim.ovalV += Math.random() < 0.5 ? -7 : 7; sim.flash = 0.5; sim.ripAmp = 0.5; sim.ripT = 0; sim.poke = true;
+  puni(420, 980, 0.14, 0.13); if (n === 2) setTimeout(()=>puni(470, 1100, 0.12, 0.11), 80);
+  kidCount();
+}
+// 物理の 1 きざみ：子の動き（自分で行き先を決める）
+function kidsPre(h){
+  if (kidsHidden) return;
+  const mp = slimeBody.position;
+  for (const k of KIDS){
+    if (k.eat >= 0) continue;
+    const ai = k.ai, b = k.phys, s = k.sim; k.age += h; ai.t -= h;
+    const dx = mp.x - b.position.x, dz = mp.z - b.position.z, d = Math.hypot(dx, dz) || 1;
+    if (ai.t <= 0){
+      if (Math.random() < 0.3 && k.age > 1){ ai.wx = ai.wz = 0; ai.dash = false; ai.t = rnd(0.6, 2.2); }   // ひと休み
+      else {
+        const a = Math.random()*Math.PI*2; let ux = Math.cos(a), uz = Math.sin(a);
+        if (d > 7){ const w = Math.min(1, (d-7)/6)*0.85; ux = ux*(1-w) + dx/d*w; uz = uz*(1-w) + dz/d*w; const l = Math.hypot(ux,uz) || 1; ux/=l; uz/=l; }   // 遠くへ行きすぎない
+        const sp = rnd(0.45, 0.85); ai.wx = ux*sp; ai.wz = uz*sp; ai.dash = Math.random() < 0.12; ai.t = rnd(0.8, 2.6);
+        if (Math.random() < 0.22) s.pressJump();
+      }
+    }
+    if (d > 16){ ai.wx = dx/d; ai.wz = dz/d; ai.dash = true; ai.t = Math.max(ai.t, 0.5); }   // はぐれたら急いで戻る
+    if (d > 40){ b.position.set(mp.x + rnd(-3,3), mp.y + 2, mp.z + rnd(-3,3)); b.velocity.setZero(); }
+    s.sub(h, ai.wx, ai.wz, ai.dash);
+    b.velocity.x = s.vx; b.velocity.z = s.vz;
+    if (s.launch){ b.velocity.y = s.launch*(0.7 + 0.3*Math.min(1, k.size)); s.launch = 0; }
+    b.force.y -= b.mass*(G-9.82);
+    k.preVy = b.velocity.y;
+  }
+}
+function kidsPost(h){
+  if (kidsHidden || !KIDS.length) return;
+  for (const k of KIDS) k.g = false;
+  for (const c of world.contacts){
+    if (c.bi.__kid && c.ni.y < -0.5) c.bi.__kid.g = true;
+    if (c.bj.__kid && c.ni.y > 0.5) c.bj.__kid.g = true;
+  }
+  const mp = slimeBody.position;
+  for (const k of KIDS){
+    if (k.eat >= 0) continue;
+    const s = k.sim, b = k.phys;
+    s.vx = b.velocity.x; s.vz = b.velocity.z; s.vy = b.velocity.y;
+    s.px = b.position.x; s.pz = b.position.z; s.h = Math.max(0, b.position.y - k.r);
+    let g = k.g; if (s.airT < 0.1 && !s.grounded) g = false;
+    if (g){ s.noGround = 0; if (!s.grounded) s.land(Math.max(0, -k.preVy)); }
+    else { s.noGround += h; if (s.noGround > 0.08) s.grounded = false; }
+    if (b.position.y < -5){ b.position.set(mp.x + rnd(-2,2), mp.y + 2, mp.z + rnd(-2,2)); b.velocity.setZero(); }
+    // 親がさわったら吸収（ちぎれた直後は少し待つ）
+    if (k.age > KID_SAFE && Math.hypot(b.position.x - mp.x, b.position.z - mp.z) < colR + k.r + 0.06 && Math.abs(b.position.y - mp.y) < colR + k.r)
+      kidEat(k);
+  }
+}
+function kidEat(k){
+  world.removeBody(k.phys); k.eat = 0; k.from = k.phys.position.clone();
+  puni(300, 620, 0.1, 0.08); kidCount();
+}
+function kidGone(k, i){
+  for (const o of k.parts) scene.remove(o);
+  k.body.material.dispose(); k.cloud.material.dispose(); k.blob.material.dispose();
+  KIDS.splice(i, 1);
+  GROWt = Math.min(GROW_MAX, Math.cbrt(GROWt**3 + KID_EAT*k.size**3));      // 吸いこんだぶん、少し大きくなる
+  sim.sqV += 4; sim.ovalV += Math.random() < 0.5 ? -4 : 4; sim.ripAmp = 0.6; sim.ripT = 0; sim.cvy -= 0.6; sim.flash = 0.6; sim.poke = true;
+  puni(760, 320, 0.16, 0.14);
+}
+// 毎フレーム：子の見た目（吸収中は親の中へすうっと入って消える）
+function updateKids(dt){
+  GROW += (GROWt - GROW)*(1 - Math.exp(-dt*2.5));
+  for (let i=KIDS.length-1;i>=0;i--){
+    const k = KIDS[i], s = k.sim;
+    k.vis = Math.min(1, k.vis + dt*2.6);
+    let x = s.px, y0 = 0.002 + s.h, z = s.pz, sc = k.size*(0.3 + 0.7*ss(0,1,k.vis)), fade = 1;
+    if (k.eat >= 0){
+      k.eat += dt/0.45;
+      if (k.eat >= 1){ kidGone(k, i); continue; }
+      const e = ss(0,1,k.eat), K = mainSZ(), fy = k.from.y - k.r, ty = 0.002 + sim.h + H*0.22*K;
+      x = k.from.x + (sim.px - k.from.x)*e; z = k.from.z + (sim.pz - k.from.z)*e; y0 = fy + (ty - fy)*e;
+      sc *= 1 - 0.85*e; fade = 1 - e;
+      s.sq = 0.25*Math.sin(k.eat*Math.PI);                     // のびながら吸いこまれる
+    }
+    k.U.uSq.value = s.sq; k.U.uOv.value = s.oval; k.U.uL.value.set(s.lx, s.lz);
+    k.body.position.set(x, y0, z); k.body.scale.setScalar(sc);
+    k.cloud.position.set(x, y0 + 0.004*sc, z); k.cloud.scale.setScalar(0.94*sc);
+    const hc = 0.42, yc = H*hc*(1-0.48*s.sq), ld = 0.30*H*hc**1.5;
+    k.core.position.set(x + (s.lx*ld + s.cx)*sc, y0 + (yc + s.cy)*sc, z + (s.lz*ld + s.cz)*sc);
+    k.core.scale.set(sc*(1+0.12*s.sq), sc*(1-0.18*s.sq), sc*(1+0.12*s.sq));
+    k.core.rotation.set(0.25*Math.sin(s.time*0.5), s.spinPh, 0.2*Math.cos(s.time*0.37));
+    k.halo.position.copy(k.core.position); k.halo.scale.setScalar(halo.scale.x*sc);
+    const lift = clamp(s.h/1.2, 0, 1);
+    k.blob.position.set(x, 0.003, z); k.blob.scale.setScalar((1.5+0.4*s.sq)*(1-0.3*lift)*sc); k.blob.material.opacity = (1-0.6*lift)*fade;
+    if (GRASS && k.eat < 0 && s.h < 0.15) pressAt(x, z, R*0.92*sc, s.vx, s.vz, (1 - s.h/0.15*0.6)*(0.5 + 0.5*Math.min(1, k.size)));
+  }
+}
+// AR の間は子をしまっておく（戻ったら、また動きだす）
+function kidsHide(hide){
+  if (kidsHidden === hide) return; kidsHidden = hide;
+  for (const k of KIDS){ for (const o of k.parts) o.visible = !hide;
+    if (k.eat < 0){ if (hide) world.removeBody(k.phys); else world.addBody(k.phys); } }
+}
+
 // スライムと物理エンジンを 1/120 秒ずつ一緒に進める
 function physicsStep(h, wx, wz, dash){
   sim.sub(h, wx, wz, dash);
-  const b = slimeBody;
+  const b = slimeBody, rr = COL_R*mainSZ();
+  if (Math.abs(rr - colR) > 1e-4){ colR = rr; b.shapes[0].radius = rr; b.shapes[0].updateBoundingSphereRadius(); b.updateBoundingRadius(); b.aabbNeedsUpdate = true; }
   b.velocity.x = sim.vx; b.velocity.z = sim.vz;
   if (sim.launch){
     let v = sim.launch;
@@ -1752,16 +1923,18 @@ function physicsStep(h, wx, wz, dash){
   const preVy = b.velocity.y;
   for (const it of items) pushStep(it, h);
   armsPhys(h);
+  kidsPre(h);
   world.step(h);
+  kidsPost(h);
   sim.vx = b.velocity.x; sim.vz = b.velocity.z; sim.vy = b.velocity.y;
-  sim.px = b.position.x; sim.pz = b.position.z; sim.h = Math.max(0, b.position.y - COL_R);
+  sim.px = b.position.x; sim.pz = b.position.z; sim.h = Math.max(0, b.position.y - colR);
   if (CLIMB.on){ sim.grounded = true; sim.noGround = 0; if (CLIMB.done) climbEnd(); return; }
   let g = false;
   for (const c of world.contacts){ if ((c.bi===b && c.ni.y < -0.5) || (c.bj===b && c.ni.y > 0.5)){ g = true; break; } }
   if (sim.airT < 0.1 && !sim.grounded) g = false;
   if (g){ sim.noGround = 0; if (!sim.grounded) sim.land(Math.max(0, -preVy)); }
   else { sim.noGround += h; if (sim.noGround > 0.08) sim.grounded = false; }
-  if (b.position.y < -5){ b.position.set(0, COL_R+1, 0); b.velocity.setZero(); }
+  if (b.position.y < -5){ b.position.set(0, colR+1, 0); b.velocity.setZero(); }
 }
 let physAcc = 0;
 function stepPhysics(dt, wx, wz, dash){
@@ -1792,7 +1965,8 @@ addEventListener("keydown", e=>{
   if (e.code==="Space") sim.pressJump();
   else if (MOODKEY[e.code] && MOODS_ENABLED) chooseMood(MOODKEY[e.code]);
   else if (e.code==="KeyG") resetGlass();
-  else if (e.code==="KeyR"){ const m=sim.manual?sim.mood:"auto"; sim.reset(); chooseMood(m); slimeBody.position.set(0,COL_R,0); slimeBody.velocity.setZero(); }
+  else if (e.code==="KeyR"){ const m=sim.manual?sim.mood:"auto"; sim.reset(); chooseMood(m); GROW = GROWt = 1; slimeBody.position.set(0,COL_R,0); slimeBody.velocity.setZero(); }
+  else if (e.code==="KeyF" && !AR.on) doSplit();
   else if (e.code==="KeyT"){ const it=nearestItem(); if (it) topple(it, it.body.position.x-sim.px, it.body.position.z-sim.pz); }
   keys.add(e.code);
 });
@@ -1814,6 +1988,7 @@ document.getElementById("bj").addEventListener("pointerdown", e=>{ e.preventDefa
 const bd=document.getElementById("bd");
 bd.addEventListener("pointerdown", e=>{ e.preventDefault(); touchDash=true; bd.classList.add("on"); });
 for (const ev of ["pointerup","pointercancel","pointerleave"]) bd.addEventListener(ev, ()=>{ touchDash=false; bd.classList.remove("on"); });
+document.getElementById("split").addEventListener("click", e=>{ doSplit(); hideHint(); if (e.pointerType !== "touch") renderer.domElement.focus(); });
 ["bq","be"].forEach((id, i)=>{ const el=document.getElementById(id);
   el.addEventListener("pointerdown", e=>{ e.preventDefault(); audio(); touchArm[i]=true; el.classList.add("on"); hideHint(); });
   for (const ev of ["pointerup","pointercancel","pointerleave"]) el.addEventListener(ev, ()=>{ touchArm[i]=false; el.classList.remove("on"); }); });
@@ -1938,6 +2113,7 @@ function arEnter(){
   if (AR.on) return;
   document.body.classList.add("ar");
   AR.on = true; AR.saved = {pos:camera.position.clone(), tgt:controls.target.clone(), fov:camera.fov};
+  kidsHide(true);
   arEls.field.setAttribute("aria-selected","false"); arEls.ar.setAttribute("aria-selected","true");
   arEls.panel.hidden = false; arEls.help.hidden = true; arEls.pad.style.display = "none"; arEls.hint.classList.add("off");
   arEls.sub.textContent = "机や床に、スライムをよぼう";
@@ -1955,7 +2131,7 @@ function arLeave(){
   if (XR.session){ XR.session.end(); }
   arStop();
   document.body.classList.remove("ar");
-  AR.on = false; AR.placed = false;
+  AR.on = false; AR.placed = false; kidsHide(false);
   arEls.field.setAttribute("aria-selected","true"); arEls.ar.setAttribute("aria-selected","false");
   arEls.panel.hidden = true; arEls.status.hidden = true; arEls.ctl.hidden = true; arEls.help.hidden = false; arEls.pad.style.display = "";
   arEls.sub.textContent = subField;
@@ -2320,11 +2496,12 @@ function frame(now){
   if (AR.on){ arFrame(dt, wx, wz, dash); requestAnimationFrame(frame); return; }
   stepPhysics(dt, wx, wz, dash);
   apply();
+  updateKids(dt);
   updateArms(dt);
   updateGrass(dt);
   if (PROPS) updateProps(false);
   // カメラがやさしく追いかける
-  const tx = sim.px, ty = 0.35+sim.h*0.4, tz = sim.pz, a = 1-Math.exp(-dt*5);
+  const tx = sim.px, ty = 0.35*mainSZ()+sim.h*0.4, tz = sim.pz, a = 1-Math.exp(-dt*5);
   const ox = (tx-controls.target.x)*a, oy=(ty-controls.target.y)*a, oz=(tz-controls.target.z)*a;
   controls.target.x+=ox; controls.target.y+=oy; controls.target.z+=oz;
   camera.position.x+=ox; camera.position.y+=oy; camera.position.z+=oz;
