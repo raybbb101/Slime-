@@ -1436,6 +1436,7 @@ function aimArm(a, sh){
 function updateArms(dt){
   camera.getWorldDirection(_cf); _cf.y = 0; if (_cf.lengthSq()<1e-6) _cf.set(0,0,-1); _cf.normalize();
   _cr.set(-_cf.z, 0, _cf.x);
+  if (CLIMB.on){ climbArms(dt); return; }
   const t = sim.time;
   for (const [ai, a] of arms.entries()){
     const hold = armKeys[ai].some(k=>keys.has(k)) || touchArm[ai];
@@ -1526,6 +1527,197 @@ function buildArm(a, sh, t, dt){
   else a.hand.scale.set(hr*(1+sq), hr*(1-sq*1.6), hr*(1+sq));
 }
 
+// ---------------------------------------------------------------- AR：机の上の物（段差）を見つけて、越える・よじ登る
+// ・本物の AR の時だけ。スマホの奥行きセンサー（なければ、いくつかの光線が当たった所）から、置いた場所のまわり 1.6m 四方の
+//   「高さの地図」（2.5cm ます）を作る。地図はスライムが乗れる地面（物理の高さの面）になる
+// ・低い段差はぴょんと跳びこえる。高い物は両手をのばして、ふちをつかんで、よいしょと登る。高すぎる物は登れない
+const TER = {N:64, cell:0.025, h:new Float32Array(64*64), n:new Uint8Array(64*64), dirty:false, t:0, body:null, dots:null,
+  conv:-1, score:[0,0,0,0], calN:0, depthOK:false, scan:[], hopCool:0, tall:0, count:0};
+const HOP_MAX = 0.8, CLIMB_MAX = 3.8;                  // ゲームの長さ（スライムの高さ 0.7）で：これより低いと跳ぶ、高いと登る、もっと高いと無理
+const CLIMB = {on:false, t:0, from:new THREE.Vector3(), dir:new THREE.Vector3(), side:new THREE.Vector3(), dw:0, top:0,
+  grab:[new THREE.Vector3(), new THREE.Vector3()], TR:0.45, TP:0.8, TO:0.4, done:false, sounds:0};
+{
+  const g = new THREE.CircleGeometry(0.075, 10); g.rotateX(-Math.PI/2);
+  TER.dots = new THREE.InstancedMesh(g, new THREE.MeshBasicMaterial({color:0x7fe8ff, transparent:true, opacity:0.45, depthWrite:false}), TER.N*TER.N);
+  TER.dots.count = 0; TER.dots.frustumCulled = false; TER.dots.visible = false; scene.add(TER.dots);
+}
+function terReset(){
+  TER.h.fill(0); TER.n.fill(0); TER.dirty = true; TER.t = 1; TER.tall = 0; TER.count = 0;
+  terRebuild(); CLIMB.on = false;
+}
+// 現実の世界の点（メートル）を地図に入れる
+function terAdd(wx, wy, wz){
+  const rx = wx - scene.position.x, ry = wy - scene.position.y, rz = wz - scene.position.z;
+  if (ry < -0.03 || ry > 0.6) return;                  // 机より下（ふちの外）や、高すぎる所（人や壁）は使わない
+  if (AR.tip && AR.tipSeen > 2 && ry > 0.008 && Math.hypot(rx - AR.tip.x*XR.S, rz - AR.tip.z*XR.S) < 0.1) return;   // 指や手は段差にしない
+  const i = Math.floor(rx/TER.cell + TER.N/2), k = Math.floor(rz/TER.cell + TER.N/2);
+  if (i < 0 || k < 0 || i >= TER.N || k >= TER.N) return;
+  const j = k*TER.N + i, y = Math.max(0, ry), h0 = TER.h[j];
+  TER.h[j] = h0 + (y - h0)*(TER.n[j] < 2 ? 0.6 : y > h0 ? 0.3 : 0.15);   // 高い方へはわりと早く、低い方へはゆっくり
+  if (TER.n[j] < 255) TER.n[j]++;
+  if (Math.abs(TER.h[j] - h0) > 0.004) TER.dirty = true;
+}
+const TER_MIN = 0.012;                                  // これより低い（1.2cm）でこぼこは平らとみなす
+function terCellH(i, k){ const j = k*TER.N + i; return (TER.n[j] >= 2 && TER.h[j] > TER_MIN) ? TER.h[j] : 0; }
+// ゲームの座標 (x, z) の高さ（ゲームの長さ）。半径 r の中のいちばん高い所
+function terH(x, z, r = 0){
+  const S = XR.S, c = TER.cell, N = TER.N;
+  const i0 = Math.floor((x - r)*S/c + N/2), i1 = Math.floor((x + r)*S/c + N/2), k0 = Math.floor((z - r)*S/c + N/2), k1 = Math.floor((z + r)*S/c + N/2);
+  let m = 0;
+  for (let k=Math.max(0,k0); k<=Math.min(N-1,k1); k++) for (let i=Math.max(0,i0); i<=Math.min(N-1,i1); i++) m = Math.max(m, terCellH(i, k));
+  return m/S;
+}
+// 地図から、物理の高さの面と、見つけた段差の点々を作り直す
+function terRebuild(){
+  TER.dirty = false; TER.t = 0;
+  if (TER.body){ world.removeBody(TER.body); TER.body = null; }
+  const N = TER.N, S = XR.S, es = TER.cell/S;
+  let n = 0, any = false; const m4 = new THREE.Matrix4();
+  const data = [];
+  for (let i=0;i<N;i++){ const col = []; for (let j=0;j<N;j++){ const h = terCellH(i, N-1-j)/S; col.push(h); if (h > 0) any = true; } data.push(col); }
+  for (let k=0;k<N;k++) for (let i=0;i<N;i++){ const h = terCellH(i, k);
+    if (h > 0 && n < N*N){ TER.dots.setMatrixAt(n++, m4.makeTranslation((i - N/2 + 0.5)*es, h/S + 0.02, (k - N/2 + 0.5)*es)); } }
+  TER.dots.count = n; TER.dots.instanceMatrix.needsUpdate = true; TER.count = n;
+  if (!any) return;
+  const body = new CANNON.Body({mass:0, material:world.defaultMaterial});
+  body.addShape(new CANNON.Heightfield(data, {elementSize:es}));
+  body.quaternion.setFromEuler(-Math.PI/2, 0, 0);
+  body.position.set((-N/2 + 0.5)*es, 0, (-N/2 + 0.5)*es + (N-1)*es);
+  world.addBody(body); TER.body = body;
+}
+// 進む向きの先を見て：低い段差は跳ぶ、高い段差は登りはじめる、高すぎたら止まる
+function terAssist(dt, wx, wz, dash){
+  if (CLIMB.on) return [0, 0, false];
+  TER.hopCool -= dt; TER.tall = Math.max(0, TER.tall - dt);
+  const m = Math.hypot(wx, wz);
+  if (!TER.count || m < 0.25 || !sim.grounded) return [wx, wz, dash];
+  const b = slimeBody.position, dx = wx/m, dz = wz/m;
+  const hNow = Math.max(terH(b.x, b.z, COL_R*0.5), b.y - COL_R);
+  let hA = 0, dw = -1;
+  for (let s = 0; s <= COL_R + 0.55; s += 0.05){
+    const h = terH(b.x + dx*s, b.z + dz*s, 0.12);
+    if (h - hNow > 0.2 && dw < 0) dw = s;
+    if (s >= COL_R*0.6) hA = Math.max(hA, h);
+  }
+  const step = hA - hNow;
+  if (step <= 0.2 || dw < 0) return [wx, wz, dash];
+  if (step <= HOP_MAX){                                 // ぴょんと越える
+    if (TER.hopCool <= 0){ sim.pressJump(); TER.hopCool = 0.7; }
+    return [wx, wz, dash || step > 0.5];
+  }
+  if (step > CLIMB_MAX){ TER.tall = 1.2; return [wx, wz, dash]; }   // 高すぎて登れない（ぶつかって止まる）
+  if (dw > COL_R + 0.25) return [wx, wz, dash];         // もう少し近づいてから
+  // よじ登る：ふち（壁の上の、いちばん手前の高い所）をさがす
+  let top = 0;
+  for (let s = dw; s <= dw + 0.8; s += 0.05) top = Math.max(top, terH(b.x + dx*s, b.z + dz*s, 0.1));
+  CLIMB.on = true; CLIMB.t = 0; CLIMB.done = false; CLIMB.sounds = 0;
+  CLIMB.from.set(b.x, b.y, b.z); CLIMB.dir.set(dx, 0, dz); CLIMB.side.set(-dz, 0, dx); CLIMB.dw = dw; CLIMB.top = top;
+  CLIMB.TP = 0.45 + 0.22*(top - hNow);
+  const ex = b.x + dx*(dw + 0.06), ez = b.z + dz*(dw + 0.06);
+  for (const [ai, a] of arms.entries()){
+    const sgn = Math.sign(a.sign*(_cr.x*CLIMB.side.x + _cr.z*CLIMB.side.z)) || (ai ? 1 : -1);
+    CLIMB.grab[ai].set(ex + CLIMB.side.x*0.36*sgn, top + 0.04, ez + CLIMB.side.z*0.36*sgn);
+    a.holding = false; a.target = null; if (a.grabbed) armRelease(a, false);
+    if (a.len < 0.05){ shoulder(a, _sh); a.tip.copy(_sh); a.tipV.set(0,0,0); }
+  }
+  slimeBody.type = CANNON.Body.KINEMATIC; slimeBody.velocity.setZero();
+  sim.sqV += 2.0; puni(520, 860, 0.11, 0.16);
+  return [0, 0, false];
+}
+const ease = u=>u <= 0 ? 0 : u >= 1 ? 1 : u*u*(3 - 2*u);
+// よじ登る動き：1) 手をのばしてふちをつかむ 2) 体を引き上げる 3) 上へ乗りこえる
+function climbTarget(h, out){
+  const C = CLIMB; C.t += h;
+  const tP = C.t - C.TR, tO = tP - C.TP;
+  const wallX = C.from.x + C.dir.x*Math.max(0, C.dw - COL_R*0.85), wallZ = C.from.z + C.dir.z*Math.max(0, C.dw - COL_R*0.85);
+  const upY = C.top + COL_R*0.7;
+  if (tP < 0){                                          // 手をのばしている間：少し後ろにためる
+    const k = Math.sin(Math.PI*Math.min(1, C.t/C.TR))*0.08;
+    return out.set(C.from.x - C.dir.x*k, C.from.y - k*0.6, C.from.z - C.dir.z*k);
+  }
+  if (C.sounds === 0){ C.sounds = 1; puni(380, 210, 0.16, 0.22); sim.sqV -= 2.2; for (const a of arms) a.hsqV += 9; }
+  if (tO < 0){                                          // 引き上げる（壁にそって）
+    const u = tP/C.TP, e = ease(u);
+    return out.set(C.from.x + (wallX - C.from.x)*ease(u*2.5), C.from.y + (upY - C.from.y)*e, C.from.z + (wallZ - C.from.z)*ease(u*2.5));
+  }
+  if (C.sounds === 1){ C.sounds = 2; sim.sqV += 2.5; }
+  const u = Math.min(1, tO/C.TO), e = ease(u);           // ふちの上へ、ころんと乗る
+  const fx = C.from.x + C.dir.x*(C.dw + COL_R + 0.3), fz = C.from.z + C.dir.z*(C.dw + COL_R + 0.3);
+  if (u >= 1) C.done = true;
+  return out.set(wallX + (fx - wallX)*e, upY + (C.top + COL_R + 0.02 - upY)*e + 0.15*Math.sin(Math.PI*u), wallZ + (fz - wallZ)*e);
+}
+function climbEnd(){
+  CLIMB.on = false; slimeBody.type = CANNON.Body.DYNAMIC; slimeBody.velocity.set(CLIMB.dir.x*0.8, 0, CLIMB.dir.z*0.8);
+  slimeBody.wakeUp(); sim.grounded = true; sim.land(2.5); puni(620, 980, 0.09, 0.14);
+  for (const a of arms){ a.holding = false; a.len = a.tip.distanceTo(shoulder(a, _sh)); a.hsqV -= 6; }
+}
+const _ct = new THREE.Vector3();
+// 登っている間の手：つかむ所へのびて、つかんだらそこにくっついたまま
+function climbArms(dt){
+  const C = CLIMB, t = sim.time;
+  for (const [ai, a] of arms.entries()){
+    const sh = shoulder(a, _sh);
+    if (C.t < C.TR){
+      a.tipV.addScaledVector(_t.copy(C.grab[ai]).sub(a.tip), 230*dt).multiplyScalar(Math.exp(-15*dt));
+      a.tip.addScaledVector(a.tipV, dt);
+    } else { a.tip.copy(C.grab[ai]); a.tipV.set(0,0,0); }
+    a.len = a.tip.distanceTo(sh); a.mesh.visible = true; a.hand.visible = true;
+    buildArm(a, sh, t, dt);
+    if (C.t >= C.TR) a.hand.scale.set(0.128*1.32, 0.128*0.62, 0.128*1.32);   // ぺたっとつかむ
+  }
+}
+// スマホの奥行きセンサーから、画面のあちこちの点の高さをはかる
+const _di = new THREE.Matrix4(), _dw = new THREE.Matrix4(), _dv = new THREE.Vector3(), _dp = new THREE.Vector3();
+function xrDepth(frame, ref){
+  const pose = frame.getViewerPose(ref), view = pose && pose.views[0];
+  if (!view) return;
+  let di = null;
+  try { di = frame.getDepthInformation(view); } catch(e){ TER.depthOK = false; return; }
+  if (!di) return;
+  TER.depthOK = true;
+  _di.fromArray(view.projectionMatrix).invert(); _dw.fromArray(view.transform.matrix);
+  const GX = 48, GY = 36, cal = TER.conv < 0, py = scene.position.y;
+  let tot = 0;
+  for (let gy=0; gy<GY; gy++) for (let gx=0; gx<GX; gx++){
+    const u = (gx + 0.5)/GX, v = (gy + 0.5)/GY;
+    let d; try { d = di.getDepthInMeters(u, v); } catch(e){ continue; }
+    if (!(d > 0.08 && d < 2.5)) continue;
+    tot++;
+    for (let c = cal ? 0 : TER.conv; c <= (cal ? 3 : TER.conv); c++){
+      // 0/1：画面の上下の向き、0/2：奥行きが「まっすぐ前への距離」か「光線の長さ」か（機種ごとのちがいを、最初に机の平らさで見分ける）
+      _dv.set(u*2 - 1, (c & 1) ? v*2 - 1 : 1 - v*2, -1).applyMatrix4(_di).normalize();
+      _dp.copy(_dv).multiplyScalar((c & 2) ? d : d/Math.max(0.05, -_dv.z)).applyMatrix4(_dw);
+      if (cal){ if (Math.abs(_dp.y - py) < 0.012) TER.score[c]++; }
+      else terAdd(_dp.x, _dp.y, _dp.z);
+    }
+  }
+  if (cal && tot > 50 && ++TER.calN >= 6){
+    const best = TER.score.indexOf(Math.max(...TER.score));
+    if (TER.score[best] > TER.calN*tot*0.12 || TER.calN > 40) TER.conv = best;
+  }
+}
+// 奥行きセンサーがない時：画面のまん中あたりの 9 本の光線が当たった所（平面や特徴点）を集める
+async function xrScanSetup(session){
+  TER.scan = [];
+  try {
+    const viewer = await session.requestReferenceSpace("viewer");
+    for (const dy of [-0.28, 0, 0.28]) for (const dx of [-0.22, 0, 0.22]){
+      const ray = new XRRay({x:0, y:0, z:0, w:1}, {x:dx, y:dy, z:-1, w:0});
+      let src = null;
+      try { src = await session.requestHitTestSource({space:viewer, offsetRay:ray, entityTypes:["point", "plane"]}); }
+      catch(e){ try { src = await session.requestHitTestSource({space:viewer, offsetRay:ray}); } catch(e2){} }
+      if (src) TER.scan.push(src);
+    }
+  } catch(e){}
+}
+function xrScanHits(frame, ref){
+  for (const src of TER.scan){
+    let hs; try { hs = frame.getHitTestResults(src); } catch(e){ continue; }
+    const p = hs.length && hs[0].getPose(ref);
+    if (p) terAdd(p.transform.position.x, p.transform.position.y, p.transform.position.z);
+  }
+}
+
 // スライムと物理エンジンを 1/120 秒ずつ一緒に進める
 function physicsStep(h, wx, wz, dash){
   sim.sub(h, wx, wz, dash);
@@ -1555,6 +1747,7 @@ function physicsStep(h, wx, wz, dash){
       sim.vx = b.velocity.x; sim.vz = b.velocity.z;
     }
   }
+  if (CLIMB.on){ const p = climbTarget(h, _ct); b.velocity.set((p.x-b.position.x)/h, (p.y-b.position.y)/h, (p.z-b.position.z)/h); }   // よじ登っている間は決まった動き
   b.force.y -= b.mass*(G-9.82);                        // スライムだけ少し重め（キビキビ跳ねる）
   const preVy = b.velocity.y;
   for (const it of items) pushStep(it, h);
@@ -1562,6 +1755,7 @@ function physicsStep(h, wx, wz, dash){
   world.step(h);
   sim.vx = b.velocity.x; sim.vz = b.velocity.z; sim.vy = b.velocity.y;
   sim.px = b.position.x; sim.pz = b.position.z; sim.h = Math.max(0, b.position.y - COL_R);
+  if (CLIMB.on){ sim.grounded = true; sim.noGround = 0; if (CLIMB.done) climbEnd(); return; }
   let g = false;
   for (const c of world.contacts){ if ((c.bi===b && c.ni.y < -0.5) || (c.bj===b && c.ni.y > 0.5)){ g = true; break; } }
   if (sim.airT < 0.1 && !sim.grounded) g = false;
@@ -1949,9 +2143,12 @@ async function xrStart(){
   arEnter(); arStop(); arEls.panel.hidden = true; arEls.status.hidden = true; arEls.ctl.hidden = true;
   xrEls.ov.hidden = false; xrEls.txt.textContent = "ARをはじめているよ…";
   let session;
+  const opts = {requiredFeatures:["hit-test"], optionalFeatures:["dom-overlay", "camera-access"], domOverlay:{root:xrEls.ov}};
   try {
-    session = await navigator.xr.requestSession("immersive-ar", {requiredFeatures:["hit-test"],
-      optionalFeatures:["dom-overlay", "camera-access"], domOverlay:{root:xrEls.ov}});
+    try {                                               // 奥行きセンサー（机の上の物の高さをはかる）も使えたら使う
+      session = await navigator.xr.requestSession("immersive-ar", {...opts, optionalFeatures:[...opts.optionalFeatures, "depth-sensing"],
+        depthSensing:{usagePreference:["cpu-optimized"], dataFormatPreference:["luminance-alpha", "float32"]}});
+    } catch(e){ session = await navigator.xr.requestSession("immersive-ar", opts); }
   } catch(e){
     xrEls.ov.hidden = true; arEls.panel.hidden = false;
     arMsg("本物のARをはじめられなかったよ。カメラのほうで遊んでね。"); return;
@@ -1966,12 +2163,18 @@ async function xrStart(){
   scene.position.set(0, 0, 0); xrScale(+xrEls.size.value);
   session.addEventListener("select", xrSelect);
   session.addEventListener("end", xrEnded);
+  // 奥行きセンサーはこのページが自分で読む（three.js には見せない：three.js は GPU 用の読み方しかできず、止まってしまうことがある）
+  try { const ef = session.enabledFeatures;
+    if (ef && ef.includes("depth-sensing")) Object.defineProperty(session, "enabledFeatures", {value:ef.filter(f=>f !== "depth-sensing"), configurable:true});
+  } catch(e){}
   renderer.xr.enabled = true; renderer.xr.setReferenceSpaceType("local");
   try {
     await renderer.xr.setSession(session);
     const viewer = await session.requestReferenceSpace("viewer");
     XR.hitSource = await session.requestHitTestSource({space:viewer});
   } catch(e){ console.warn("AR を始められなかった:", e); session.end(); return; }
+  TER.conv = -1; TER.score = [0,0,0,0]; TER.calN = 0; TER.depthOK = false; terReset();
+  xrScanSetup(session);
   try { XR.binding = new XRWebGLBinding(session, renderer.getContext()); } catch(e){ XR.binding = null; }
   loadHands();
   renderer.setAnimationLoop(xrLoop);
@@ -1979,7 +2182,7 @@ async function xrStart(){
 function xrSelect(){
   if (!XR.hit) return;
   if (!XR.placed){                                   // スキャンした所にスライムを置く（上からぽとん）
-    scene.position.copy(XR.hit);
+    scene.position.copy(XR.hit); terReset();
     sim.reset(); slimeBody.velocity.setZero(); slimeBody.position.set(0, COL_R + 2.2, 0);
     XR.placed = true; AR.placed = true; AR.tap = null; AR.tip = null;
   } else AR.tap = toGame(XR.hit);                     // 画面のまん中で見ている所へおいで
@@ -1987,6 +2190,9 @@ function xrSelect(){
 function xrEnded(){
   renderer.setAnimationLoop(null); renderer.xr.enabled = false;
   if (XR.hitSource){ try { XR.hitSource.cancel(); } catch(e){} }
+  for (const s of TER.scan){ try { s.cancel(); } catch(e){} } TER.scan = [];
+  if (CLIMB.on){ CLIMB.on = false; slimeBody.type = CANNON.Body.DYNAMIC; }
+  if (TER.body){ world.removeBody(TER.body); TER.body = null; } TER.dots.visible = false;
   XR.session = null; XR.active = false; XR.hitSource = null; XR.binding = null; XR.placed = false; AR.placed = false;
   scene.position.set(0, 0, 0); scene.scale.setScalar(1);
   const c = sun.shadow.camera, o = XR.saved.shadow;
@@ -2000,7 +2206,12 @@ function xrEnded(){
 }
 xrEls.btn.addEventListener("click", ()=>{ audio(); xrStart(); });
 xrEls.exit.addEventListener("click", ()=>{ if (XR.session) XR.session.end(); });
-xrEls.size.addEventListener("input", ()=>{ if (XR.active) xrScale(+xrEls.size.value); });
+xrEls.size.addEventListener("input", ()=>{ if (XR.active){ xrScale(+xrEls.size.value); TER.dirty = true; } });
+// three.js は奥行きセンサーが CPU 用の時もGPU 用の読み出しをしようとして止まるので、その時は「なし」を返すようにしておく
+if (window.XRWebGLBinding && XRWebGLBinding.prototype.getDepthInformation){
+  const gdi = XRWebGLBinding.prototype.getDepthInformation;
+  XRWebGLBinding.prototype.getDepthInformation = function(v){ try { return gdi.call(this, v); } catch(e){ return null; } };
+}
 
 // カメラの映像（GPU の中にある）を小さく写して読み出す
 function xrGrab(view){
@@ -2067,12 +2278,22 @@ function xrLoop(time, frame){
   if (XR.hit){ reticle.visible = true; reticle.position.copy(toGame(XR.hit)); reticle.position.y += 0.02; reticle.material.opacity = XR.placed ? 0.35 : 0.9; }
   else reticle.visible = false;
   if (XR.placed && HL.state === "ready" && XR.binding && (++XR.n % 3 === 0)) xrFinger(frame, ref);
+  if (XR.placed){                                       // 机の上の物（段差）を見る
+    TER.t += dt; TER.k = (TER.k || 0) + 1;
+    if (typeof frame.getDepthInformation === "function" && TER.k % 3 === 1) xrDepth(frame, ref);
+    if (!TER.depthOK && TER.k % 2 === 0) xrScanHits(frame, ref);
+    if (TER.dirty && TER.t > 0.5 && !CLIMB.on) terRebuild();
+  }
+  TER.dots.visible = XR.placed;
   let [wx, wz, dash] = arSteer(dt, 0, 0, false);
+  [wx, wz, dash] = terAssist(dt, wx, wz, dash);
   if (XR.placed){ stepPhysics(dt, wx, wz, dash); apply(); updateArms(dt); }
   for (const o of slimeParts) o.visible = XR.placed;
   trail.visible = false;
   const s = slimeBody.position; sun.position.set(s.x-6, 12, s.z+8); sun.target.position.set(s.x, 0, s.z);
   xrEls.txt.textContent = !XR.placed ? (XR.hit ? "見つけた！ 画面をタップして、スライムを置こう" : "スマホをゆっくり動かして、机や床をスキャンしてね")
+    : CLIMB.on ? "よいしょ、よいしょ… 手でつかんで登っているよ"
+    : TER.tall > 0 ? "高すぎて登れないみたい… ほかの道をさがしてね"
     : (AR.tip && AR.tipSeen > 2) ? "指を見つけたよ！ スライムがついていくよ"
     : HL.state === "loading" ? "指を見つける準備をしているよ…（タップした所にも来るよ）"
     : (XR.binding && XR.camOK && HL.state === "ready") ? "指をカメラに見せてね。つまむとジャンプ（タップした所にも来るよ）"
